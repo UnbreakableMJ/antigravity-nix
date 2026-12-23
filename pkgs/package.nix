@@ -78,7 +78,9 @@ let
 
   pname = if isIde then "google-antigravity-ide" else "google-antigravity2";
   desktopName = if isIde then "Google Antigravity IDE" else "Google Antigravity";
-  binaryRelPath = if isIde then "antigravity-ide" else "antigravity";
+  # The Desktop tarball names its Electron binary antigravity-app (seen in
+  # 2.43.0; it was plain antigravity in 2.28.1).
+  binaryRelPath = if isIde then "antigravity-ide" else "antigravity-app";
   # The IDE ships VS Code's CLI script, which runs cli.js under
   # ELECTRON_RUN_AS_NODE: it handles --install-extension, --list-extensions,
   # --version and the like, and launches the GUI for everything else.
@@ -86,7 +88,7 @@ let
   # launch. Antigravity 2.0 is not a VS Code fork and ships no such script.
   entryRelPath = if isIde then "bin/antigravity-ide" else binaryRelPath;
   desktopIcon = if isIde then "antigravity-ide" else "antigravity";
-  startupWMClass = if isIde then "Antigravity IDE" else "Antigravity";
+  startupWMClass = if isIde then "Antigravity IDE" else "antigravity-app";
   metaDescription =
     if isIde then
       "Google Antigravity IDE - the VS Code-based IDE fork, distributed via edgedl.me.gvt1.com"
@@ -267,6 +269,13 @@ let
       mkdir -p $out/lib/${pname}
       cp -r ./* $out/lib/${pname}/
 
+      # The wrapper execs this path by name, so a rename upstream would
+      # otherwise build cleanly and fail only at launch.
+      if [ ! -x "$out/lib/${pname}/${entryRelPath}" ]; then
+        echo "launcher ${entryRelPath} is missing from the upstream tarball" >&2
+        exit 1
+      fi
+
       # Provide a dummy tunnel script to avoid ENOENT errors when running 'antigravity tunnel'
       mkdir -p $out/lib/${pname}/resources/bin
       cat <<'EOF' > $out/lib/${pname}/resources/bin/antigravity-tunnel
@@ -416,6 +425,13 @@ let
 
       mkdir -p $out/lib/${pname}
       cp -r ./* $out/lib/${pname}/
+
+      # The wrapper execs this path by name, so a rename upstream would
+      # otherwise build cleanly and fail only at launch.
+      if [ ! -x "$out/lib/${pname}/${entryRelPath}" ]; then
+        echo "launcher ${entryRelPath} is missing from the upstream tarball" >&2
+        exit 1
+      fi
 
       # Provide a dummy tunnel script to avoid ENOENT errors when running 'antigravity tunnel'
       mkdir -p $out/lib/${pname}/resources/bin
