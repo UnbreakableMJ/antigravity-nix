@@ -50,61 +50,47 @@ is_downgrade() {
     version_lt "$latest_semver" "$current_semver"
 }
 
-# Mirrors update-version.sh: the Desktop app's version comes from the download
-# page, not its auto-updater endpoint, which has served a 2026-05-19 build for
-# months. See the long comment there.
-DOWNLOAD_PAGE="https://antigravity.google/download"
-
-fetch_app_version_from_page() {
-    curl -sL --compressed --max-time 30 "$DOWNLOAD_PAGE" \
-        | grep -oE 'antigravity-hub/[0-9]+\.[0-9]+\.[0-9]+-[0-9]+/' \
-        | head -1 \
-        | sed 's|antigravity-hub/||; s|/$||'
-}
-
 check_app() {
-local name="$1"
-local url="$2"
+	local name="$1"
+	local url="$2"
 
-echo "--- $name ---"
+	echo "--- $name ---"
 
-local current
-if [[ "$name" == "Antigravity CLI" ]]; then
-local current_url=$(jq -r ".\"$name\".\"x86_64-linux\".url" "$VERSIONS_JSON" 2>/dev/null || echo "")
-current=$(echo "$current_url" | grep -oP 'antigravity-cli/\K[0-9.]+-[0-9]+' || echo "unknown")
-else
-local current_url=$(jq -r ".\"$name\".\"x86_64-linux\".url" "$VERSIONS_JSON" 2>/dev/null || echo "")
-current=$(echo "$current_url" | grep -oP '[0-9]+\.[0-9]+\.[0-9]+-[0-9]+' || echo "unknown")
-fi
+	local current
+	if [[ "$name" == "Antigravity CLI" ]]; then
+		local current_url=$(jq -r ".\"$name\".\"x86_64-linux\".url" "$VERSIONS_JSON" 2>/dev/null || echo "")
+		current=$(echo "$current_url" | grep -oP 'antigravity-cli/\K[0-9.]+-[0-9]+' || echo "unknown")
+	else
+		local current_url=$(jq -r ".\"$name\".\"x86_64-linux\".url" "$VERSIONS_JSON" 2>/dev/null || echo "")
+		current=$(echo "$current_url" | grep -oP '[0-9]+\.[0-9]+\.[0-9]+-[0-9]+' || echo "unknown")
+	fi
 
-echo -e "Current version: $current"
+	echo -e "Current version: $current"
 
-local latest
-if [[ "$name" == "Antigravity 2.0" ]]; then
-latest=$(fetch_app_version_from_page)
-elif [[ "$name" == "Antigravity CLI" ]]; then
-latest=$(curl -sL "$url" | jq -r '.url | match("antigravity-cli/([0-9.]+-[0-9]+)/").captures[0].string' 2>/dev/null || echo "")
-else
-latest=$(curl -sL "$url" | jq -r '.[0] | .version + "-" + .execution_id' 2>/dev/null || echo "")
-fi
+	local latest
+	if [[ "$name" == "Antigravity CLI" ]]; then
+		latest=$(curl -sL "$url" | jq -r '.url | match("antigravity-cli/([0-9.]+-[0-9]+)/").captures[0].string' 2>/dev/null || echo "")
+	else
+		latest=$(curl -sL "$url" | jq -r '.[0] | .version + "-" + .execution_id' 2>/dev/null || echo "")
+	fi
 
-if [[ -n "$latest" && "$latest" != "null-null" ]]; then
-echo -e "Latest version:  $latest"
+	if [[ -n "$latest" && "$latest" != "null-null" ]]; then
+		echo -e "Latest version:  $latest"
 
-if [[ "$current" == "$latest" ]]; then
-echo -e "${GREEN}✓ Already at latest version!${NC}"
-elif is_downgrade "$current" "$latest"; then
-echo -e "${YELLOW}⚠ API reports an OLDER version than pinned — likely stale upstream metadata, not a real downgrade. Ignoring.${NC}"
-else
-echo -e "${YELLOW}⚠ Update available!${NC}"
-fi
-else
-echo -e "${RED}Error: Could not parse version from API${NC}"
-fi
-echo ""
+		if [[ "$current" == "$latest" ]]; then
+			echo -e "${GREEN}✓ Already at latest version!${NC}"
+		elif is_downgrade "$current" "$latest"; then
+			echo -e "${YELLOW}⚠ API reports an OLDER version than pinned — likely stale upstream metadata, not a real downgrade. Ignoring.${NC}"
+		else
+			echo -e "${YELLOW}⚠ Update available!${NC}"
+		fi
+	else
+		echo -e "${RED}Error: Could not parse version from API${NC}"
+	fi
+	echo ""
 }
 
-check_app "Antigravity 2.0" "https://antigravity-auto-updater-974169037036.us-central1.run.app/releases"
+check_app "Antigravity 2.0" "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/releases"
 check_app "Antigravity CLI" "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
 check_app "Antigravity IDE" "https://antigravity-ide-auto-updater-974169037036.us-central1.run.app/releases"
 

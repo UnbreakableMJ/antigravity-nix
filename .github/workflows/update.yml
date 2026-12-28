@@ -9,10 +9,17 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: read # find the update PR's CI run
+
+# A second run would dispatch CI on the same branch and cancel the first run's CI.
+concurrency:
+  group: update-antigravity
+  cancel-in-progress: false
 
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,6 +36,8 @@ jobs:
 
       - name: Setup Nix cache
         uses: DeterminateSystems/magic-nix-cache-action@main
+
+
 
       - name: Configure Git
         run: |
@@ -48,14 +57,17 @@ jobs:
             if git diff --quiet artifacts/versions.json; then
               echo "has_changes=false" >> $GITHUB_OUTPUT
             else
+              extract_version() { jq -r ".\"$1\".\"x86_64-linux\".url" artifacts/versions.json | grep -oP '[0-9]+\.[0-9]+\.[0-9]+-[0-9]+'; }
+              APP_VERSION=$(extract_version "Antigravity 2.0")
+              IDE_VERSION=$(extract_version "Antigravity IDE")
+              CLI_VERSION=$(extract_version "Antigravity CLI")
+              # The 2.0 app is the flagship/default; track its version for the branch + release tag.
+              echo "Detected versions — app: $APP_VERSION, ide: $IDE_VERSION, cli: $CLI_VERSION"
+              echo "new_version=$APP_VERSION" >> $GITHUB_OUTPUT
+              echo "app_version=$APP_VERSION" >> $GITHUB_OUTPUT
+              echo "ide_version=$IDE_VERSION" >> $GITHUB_OUTPUT
+              echo "cli_version=$CLI_VERSION" >> $GITHUB_OUTPUT
               echo "has_changes=true" >> $GITHUB_OUTPUT
-
-              # Extract a version string for the PR branch name (use IDE version)
-              NEW_VERSION=$(jq -r '.["Antigravity IDE"]["x86_64-linux"].url | match("[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+").string' artifacts/versions.json 2>/dev/null || \
-                            jq -r '.["Antigravity 2.0"]["x86_64-linux"].url | match("[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+").string' artifacts/versions.json 2>/dev/null || \
-                            echo "unknown")
-              echo "Detected new version: $NEW_VERSION"
-              echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
             fi
           else
             echo "update_success=false" >> $GITHUB_OUTPUT
@@ -64,64 +76,54 @@ jobs:
             exit 1
           fi
 
-      # Hard gate: the products people actually install. A version bump can move
-      # files the installPhase hardcodes, and that only shows up at build time,
-      # so this has to build rather than trust the prefetched hashes. Runner
-      # architecture only — the other three platforms cannot be built here, and
-      # four Electron trees would not fit on the runner's disk anyway.
-      - name: Build Antigravity IDE, Desktop and CLI
+      - name: Verify packages build
         if: steps.update.outputs.has_changes == 'true'
         run: |
-          nix build -L --no-link \
-            .#google-antigravity-ide \
-            .#google-antigravity-desktop \
-            .#google-antigravity-cli
+          echo "Running flake check..."
+          nix flake check
+          echo "Building updated packages (verifies the new hashes before opening a PR)..."
+          # The no-FHS IDE patches the agy extension and fails the build when
+          # an IDE release moves the patch anchors (issue #145).
+          nix build .#default .#google-antigravity-ide .#google-antigravity-ide-no-fhs .#google-antigravity-cli --no-link --print-build-logs
 
-      # Soft check: the SDK is a pre-1.0 PyPI package and breaks far more often
-      # than the stable products. It used to be a hard gate, and on 2026-07-21
-      # that stopped being a safety net and became the bug: google-antigravity
-      # 0.1.12 ships protobuf gencode 7.35.0 while nixpkgs carries runtime
-      # 6.33.0, protobuf refuses the mismatch, and every daily run failed before
-      # opening a PR. Four IDE releases went unproposed because an optional
-      # Python package would not import. It reports now instead of blocking; the
-      # PR body carries the result so a broken SDK is still visible.
-      - name: Build Antigravity SDK
-        id: sdk
+      # A PR opened with GITHUB_TOKEN is authored by github-actions[bot]: its
+      # pull_request runs wait for a user's approval, and CI dispatched by hand
+      # does not count as the PR's checks. A PR opened by the updater App runs
+      # ci.yml like any other PR, so the master ruleset sees its checks.
+      - name: Get updater App token
+        id: app-token
         if: steps.update.outputs.has_changes == 'true'
-        continue-on-error: true
-        run: nix build -L --no-link .#google-antigravity-sdk
-
-      - name: Record SDK build result
-        id: sdkstatus
-        if: steps.update.outputs.has_changes == 'true'
-        run: |
-          if [ "${{ steps.sdk.outcome }}" = "success" ]; then
-            echo "sdk_status=:white_check_mark: SDK builds" >> $GITHUB_OUTPUT
-          else
-            echo "sdk_status=:warning: **SDK build FAILED** — merging anyway; the IDE, Desktop and CLI are unaffected. Investigate separately." >> $GITHUB_OUTPUT
-          fi
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Create Pull Request
+        id: cpr
         if: steps.update.outputs.has_changes == 'true'
         uses: peter-evans/create-pull-request@v6
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          commit-message: "chore: update antigravity to ${{ steps.update.outputs.new_version }}"
-          title: "chore: update antigravity to ${{ steps.update.outputs.new_version }}"
+          token: ${{ steps.app-token.outputs.token }}
+          commit-message: "chore: update antigravity (app ${{ steps.update.outputs.app_version }}, ide ${{ steps.update.outputs.ide_version }}, cli ${{ steps.update.outputs.cli_version }})"
+          title: "chore: update antigravity (app ${{ steps.update.outputs.app_version }}, ide ${{ steps.update.outputs.ide_version }}, cli ${{ steps.update.outputs.cli_version }})"
           body: |
             ## Google Antigravity Update
 
-            This PR updates Google Antigravity to version **${{ steps.update.outputs.new_version }}**.
+            This PR updates the Google Antigravity Nix flake packages.
+            
+            Detected versions:
+            - **Antigravity 2.0 app** (`default`): `${{ steps.update.outputs.app_version }}`
+            - **Antigravity IDE**: `${{ steps.update.outputs.ide_version }}`
+            - **Antigravity CLI** (`agy`): `${{ steps.update.outputs.cli_version }}`
 
             ### Changes
-            - Updated URLs and hashes in `artifacts/versions.json`
+            - Updated versions and hashes in `artifacts/versions.json`
 
             ### Testing
-            - ✅ IDE, Desktop and CLI built on x86_64-linux
-            - ${{ steps.sdkstatus.outputs.sdk_status }}
-
-            Hashes for the other three platforms are prefetched, not built —
-            `nix-prefetch-url` verifies the download, not the install phase.
+            - ✅ Built successfully
+            - ✅ Flake checks passed
 
             ### Changelog
             See: https://antigravity.google/releases
@@ -134,46 +136,92 @@ jobs:
             automated
             antigravity-update
 
-      - name: Enable auto-merge
+      # The merge happens here, not through auto-merge, because release.yml
+      # fires when this workflow completes and must find the new versions on
+      # master. It merges with GITHUB_TOKEN so that the merge itself triggers no
+      # push workflows.
+      - name: Wait for the PR's CI and merge it
         if: steps.update.outputs.has_changes == 'true'
+        timeout-minutes: 90
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEW_VERSION: ${{ steps.update.outputs.new_version }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+          HEAD_SHA: ${{ steps.cpr.outputs.pull-request-head-sha }}
+          BRANCH: ${{ steps.cpr.outputs.pull-request-branch }}
         run: |
-          # Retry loop with exponential backoff to find the PR
-          MAX_ATTEMPTS=5
-          ATTEMPT=1
-          WAIT_TIME=5
+          set -euo pipefail
 
-          while [ $ATTEMPT -le $MAX_ATTEMPTS ]; do
-            echo "Attempt $ATTEMPT/$MAX_ATTEMPTS: Looking for PR..."
+          if [ -z "$PR_NUMBER" ] || [ -z "$HEAD_SHA" ] || [ -z "$BRANCH" ]; then
+            echo "::error::create-pull-request returned no PR (number='$PR_NUMBER' sha='$HEAD_SHA' branch='$BRANCH')"
+            exit 1
+          fi
 
-            PR_NUMBER=$(gh pr list --head "auto-update/antigravity-$NEW_VERSION" --json number --jq '.[0].number')
-
-            if [ -n "$PR_NUMBER" ]; then
-              echo "Found PR #$PR_NUMBER"
-              echo "Enabling auto-merge..."
-
-              if gh pr merge "$PR_NUMBER" --auto --squash; then
-                echo "✓ Auto-merge enabled for PR #$PR_NUMBER"
-                exit 0
-              else
-                echo "⚠ Failed to enable auto-merge, but PR exists"
-                exit 0
-              fi
-            fi
-
-            if [ $ATTEMPT -lt $MAX_ATTEMPTS ]; then
-              echo "PR not found yet, waiting ${WAIT_TIME}s before retry..."
-              sleep $WAIT_TIME
-              WAIT_TIME=$((WAIT_TIME * 2))  # Exponential backoff
-            fi
-
-            ATTEMPT=$((ATTEMPT + 1))
+          # The PR's own pull_request run carries its checks. A run left on the
+          # same commit by a github-actions[bot] PR ends action_required with no
+          # jobs, so skip those.
+          pr_run() {
+            gh run list --workflow ci.yml --event pull_request --branch "$BRANCH" --limit 50 \
+              --json databaseId,headSha,conclusion \
+              --jq "[.[] | select(.headSha == \"$HEAD_SHA\" and .conclusion != \"action_required\")][0].databaseId // empty"
+          }
+          RUN_ID=""
+          for _ in $(seq 1 30); do
+            RUN_ID=$(pr_run)
+            [ -n "$RUN_ID" ] && break
+            sleep 10
           done
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::No pull_request CI run for $HEAD_SHA on $BRANCH. If it waits for approval, the PR was not opened by the updater App."
+            exit 1
+          fi
+          echo "CI run for PR #$PR_NUMBER: $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$RUN_ID"
 
-          echo "⚠ Could not find PR after $MAX_ATTEMPTS attempts"
-          echo "The PR may have been created but not yet visible via API"
+          # Linux gates the merge; macOS reports. A darwin-only break must not
+          # hold back the Linux update, but it still fails this run.
+          job_conclusion() {
+            gh run view "$RUN_ID" --json status,jobs --jq "
+              ([.jobs[] | select(.name == \"$1\")][0]) as \$j
+              | if \$j == null then (if .status == \"completed\" then \"missing\" else \"\" end)
+                elif \$j.status == \"completed\" then \$j.conclusion
+                else \"\" end"
+          }
+          wait_job() {
+            local c=""
+            for _ in $(seq 1 80); do
+              c=$(job_conclusion "$1")
+              if [ -n "$c" ]; then echo "$c"; return 0; fi
+              sleep 30
+            done
+            echo "timed_out"
+          }
+
+          LINUX=$(wait_job "Linux (x86_64)")
+          if [ "$LINUX" != "success" ]; then
+            echo "::error::Linux (x86_64) is '$LINUX' for PR #$PR_NUMBER; the PR stays open"
+            exit 1
+          fi
+
+          # The ruleset can take a moment to see the finished check.
+          MERGED=""
+          for _ in 1 2 3; do
+            if gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"; then
+              MERGED=1
+              break
+            fi
+            sleep 20
+          done
+          if [ -z "$MERGED" ]; then
+            echo "::error::Could not merge PR #$PR_NUMBER after Linux CI passed"
+            exit 1
+          fi
+          echo "✓ Merged PR #$PR_NUMBER"
+
+          MAC=$(wait_job "macOS (aarch64)")
+          if [ "$MAC" != "success" ]; then
+            echo "::error::macOS (aarch64) is '$MAC' for merged PR #$PR_NUMBER: the darwin packages of this update may be broken"
+            exit 1
+          fi
 
       - name: Report status
         if: always()

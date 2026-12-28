@@ -22,8 +22,8 @@
           default = pkgs.callPackage ./pkgs/google-antigravity2.nix {};
           google-antigravity = pkgs.callPackage ./pkgs/google-antigravity2.nix {};
           google-antigravity-no-fhs = pkgs.callPackage ./pkgs/google-antigravity2.nix {useFHS = false;};
-          # Alias matching Google's own "Antigravity 2.0 Desktop app" branding —
-          # same derivation as google-antigravity/default, just discoverable by name.
+          # Alias matching Google's own "Antigravity 2.0 Desktop app" branding: the
+          # same derivation as google-antigravity/default, discoverable by name.
           google-antigravity-desktop = pkgs.callPackage ./pkgs/google-antigravity2.nix {};
           google-antigravity-desktop-no-fhs = pkgs.callPackage ./pkgs/google-antigravity2.nix {useFHS = false;};
           google-antigravity-ide = pkgs.callPackage ./pkgs/google-antigravity-ide.nix {};
@@ -42,6 +42,7 @@
             curl
             jq
             gh
+            nodejs_20
           ];
 
           shellHook = ''
@@ -50,7 +51,7 @@
             echo "  ./scripts/check-version.sh  - Check current vs latest version"
             echo "  ./scripts/update-version.sh - Update to latest version"
             echo ""
-            echo "Note: Requires google-chrome-stable to be installed system-wide for browser-based apps"
+            echo "Note: browser-based apps use the system-installed browser when present, else the packaged browserPkg"
           '';
         };
       }

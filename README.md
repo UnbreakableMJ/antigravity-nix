@@ -1,35 +1,44 @@
 # antigravity-nix
 
-Auto-updating Nix Flake for Google Antigravity -- zero configuration, multi-platform, version-pinned.
+Nix Flake for Google Antigravity -- zero configuration, multi-platform, version-pinned.
 
-[![Update Antigravity](https://github.com/UnbreakableMJ/antigravity-nix/actions/workflows/update.yml/badge.svg)](https://github.com/UnbreakableMJ/antigravity-nix/actions/workflows/update.yml)
+> This is a fork of [jacopone/antigravity-nix](https://github.com/jacopone/antigravity-nix). It adds an SDK package, an IDE + CLI bundle and a guard against downgrades. GitHub Actions is off here, so versions do not update by themselves. For daily updates, use the original.
+
 [![Flake Check](https://img.shields.io/badge/flake-check%20passing-success)](https://github.com/UnbreakableMJ/antigravity-nix)
 [![NixOS](https://img.shields.io/badge/NixOS-ready-blue?logo=nixos)](https://nixos.org)
 
 ## What This Provides
 
-- **Four Components**: Packages for Antigravity 2.0 (the standalone Desktop app, also available as `google-antigravity-desktop`), Antigravity CLI (`agy`), Antigravity IDE, and the optional Antigravity SDK (Python package).
+- **Four Components**: Packages for Antigravity 2.0 (Base App, the standalone Desktop app, also available as `google-antigravity-desktop`), Antigravity IDE, Antigravity CLI (`agy`), and the optional Antigravity SDK (Python package).
 - **FHS environment** wrapping the upstream GUI binaries with all required libraries.
-- **Automated updates** via GitHub Actions (daily at 0700 UTC), with hash verification and build testing.
-- **Multi-platform** support for x86_64-linux, aarch64-linux, x86_64-darwin, and aarch64-darwin.
+- **Update script** with hash verification, which refuses to replace a pinned version with an older one.
+- **Multi-platform**: This fork builds and tests `x86_64-linux`. `aarch64-linux` is only evaluated here. macOS (`x86_64-darwin`, `aarch64-darwin`) packages are provided and evaluate, but are **experimental and currently untested** — see [macOS](#macos-experimental).
 - **Version pinning** through tagged releases for reproducible builds.
 
-### Sourcing — where each component actually comes from
+### Where each component comes from
 
-These are four genuinely separate upstream download sources, not variations of
-the same artifact — each package fetches from a different Google-owned
-endpoint, matching exactly what `antigravity.google/download` links to:
-
-| Component | Flake output(s) | Upstream source |
+| Component | Flake output | Upstream source |
 |---|---|---|
-| Desktop (agent-orchestration, standalone) | `google-antigravity` / `default` / `google-antigravity-desktop` | `storage.googleapis.com/antigravity-public/antigravity-hub` |
-| IDE (VS Code-based fork) | `google-antigravity-ide` | `edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable` |
-| CLI (`agy`) | `google-antigravity-cli` | `antigravity-cli-auto-updater-*.run.app` Cloud Run manifest — the same endpoint Google's own `curl -fsSL https://antigravity.google/cli/install.sh \| bash` installer uses |
-| SDK (optional, Python library) | `google-antigravity-sdk` | PyPI package `google-antigravity` — same project as `github.com/google-antigravity/antigravity-sdk-python` |
+| Desktop | `default` / `google-antigravity` / `google-antigravity-desktop` | `storage.googleapis.com/antigravity-public/antigravity-hub` |
+| IDE | `google-antigravity-ide` | `edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable` |
+| CLI (`agy`) | `google-antigravity-cli` | the manifest that Google's own `antigravity.google/cli/install.sh` installer uses |
+| SDK (optional) | `google-antigravity-sdk` | [`google-antigravity` on PyPI](https://pypi.org/project/google-antigravity/) |
+
+Each component is a separate package: installing one does not install another, so you can have only the IDE or only the CLI. `google-antigravity-ide-with-cli` is an extra package that installs the IDE and the CLI together.
+
+## Migrating from Antigravity 1.x
+
+Antigravity 2.0 (May 2026) split the product into three packages, and this flake's defaults changed to match:
+
+- **`default` / `google-antigravity` is now the standalone Antigravity 2.0 app** (agent orchestration), not the IDE. In the 1.x flake this attribute was the IDE.
+- **The IDE is now `google-antigravity-ide`** (`antigravity-ide` on `PATH`). It remains available, but Google is steering users toward the 2.0 app, so treat it as legacy.
+- **The CLI (`agy`) is new** — it is the successor to the Gemini CLI.
+
+If your config referenced `google-antigravity` / `google-antigravity-no-fhs` expecting the IDE, switch to `google-antigravity-ide` / `google-antigravity-ide-no-fhs`. Because this flake pins versions, you upgrade on your own schedule (`nix flake update antigravity-nix`) — unlike the upstream app, an update here can never silently replace your IDE.
 
 ## Quick Start
 
-Run the Antigravity 2.0 Desktop app (default; `google-antigravity-desktop` is an alias for the same package):
+Run the Antigravity Base App (default):
 ```bash
 nix run github:UnbreakableMJ/antigravity-nix
 ```
@@ -44,31 +53,13 @@ Run the CLI tool (`agy`):
 nix run github:UnbreakableMJ/antigravity-nix#google-antigravity-cli
 ```
 
-Run IDE + CLI together:
+Build the optional SDK (a Python library, not an app):
 ```bash
-nix run github:UnbreakableMJ/antigravity-nix#google-antigravity-ide-with-cli
-```
-
-Build the optional SDK (a Python library for building custom Antigravity/Gemini agents, not a runnable app):
-```bash
-nix build github:UnbreakableMJ/antigravity-nix#google-antigravity-sdk
+nix build github:UnbreakableMJ/antigravity-nix#google-antigravity-sdk \
+  --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
 ```
 
 ## Installation
-
-**Each component is a separate, independent package.** There is no single output
-that installs the Desktop app + IDE + CLI + SDK together automatically — not
-even `google-antigravity-ide-with-cli`, which only bundles the IDE and CLI. To
-install any combination, list each package explicitly in `environment.systemPackages`
-(NixOS), `home.packages` (Home Manager), or wherever you consume the overlay, as
-shown below. Installing the Desktop app (`default` / `google-antigravity`) does
-**not** pull in the IDE, CLI, or SDK, and vice versa.
-
-The **SDK is opt-in** the same way: it's just another package
-(`google-antigravity-sdk` / `pkgs.google-antigravity-sdk` via the overlay). Add
-it to your package list to install it; omit it (or remove the line) to skip it.
-There's no separate flag or toggle inside the flake — Nix package lists are the
-on/off switch.
 
 ### NixOS Configuration
 
@@ -90,11 +81,10 @@ Add to your `flake.nix`:
       modules = [
         {
           environment.systemPackages = [
-            antigravity-nix.packages.x86_64-linux.default # Desktop app (a.k.a. google-antigravity-desktop)
-            antigravity-nix.packages.x86_64-linux.google-antigravity-ide # IDE only
-            antigravity-nix.packages.x86_64-linux.google-antigravity-cli # CLI only (agy)
-            antigravity-nix.packages.x86_64-linux.google-antigravity-ide-with-cli # IDE + CLI together
-            antigravity-nix.packages.x86_64-linux.google-antigravity-sdk # SDK (optional, Python package)
+            antigravity-nix.packages.x86_64-linux.default # Base App
+            antigravity-nix.packages.x86_64-linux.google-antigravity-ide # IDE
+            antigravity-nix.packages.x86_64-linux.google-antigravity-cli # CLI
+            # or, in place of the two lines above: google-antigravity-ide-with-cli
           ];
         }
       ];
@@ -122,11 +112,9 @@ Add to your `flake.nix`:
       modules = [
         {
           home.packages = [
-            antigravity-nix.packages.x86_64-linux.default # Desktop app (a.k.a. google-antigravity-desktop)
+            antigravity-nix.packages.x86_64-linux.default
             antigravity-nix.packages.x86_64-linux.google-antigravity-ide
             antigravity-nix.packages.x86_64-linux.google-antigravity-cli
-            antigravity-nix.packages.x86_64-linux.google-antigravity-ide-with-cli
-            antigravity-nix.packages.x86_64-linux.google-antigravity-sdk # SDK (optional, Python package)
           ];
         }
       ];
@@ -144,11 +132,9 @@ Add to your `flake.nix`:
   ];
 
   environment.systemPackages = with pkgs; [
-    google-antigravity # a.k.a. google-antigravity-desktop
+    google-antigravity
     google-antigravity-ide
     google-antigravity-cli
-    google-antigravity-ide-with-cli
-    google-antigravity-sdk # optional
   ];
 }
 ```
@@ -164,13 +150,12 @@ For the GUI applications (`google-antigravity` and `google-antigravity-ide`), tw
 
 The **default** uses `buildFHSEnv` to create an isolated FHS environment via bubblewrap. This is the most compatible approach, but the sandbox sets the kernel's `no_new_privileges` flag, which prevents privilege escalation (`sudo`, `pkexec`) and can cause issues with nested namespaces.
 
-The **no-fhs** variant uses `autoPatchelfHook` to patch ELF binaries directly, the same approach used by VS Code in nixpkgs. It runs natively on NixOS without sandboxing.
+The **no-fhs** variant uses `autoPatchelfHook` to patch ELF binaries directly, the same approach used by VS Code in nixpkgs. It runs natively on NixOS without sandboxing. The no-fhs IDE runs this flake's `agy` CLI as its agent backend instead of the generic binary the IDE downloads into `~/.gemini/bin`, which cannot run on NixOS without `nix-ld`; override `google-antigravity-cli` to use a different build.
 
 ```nix
 # Use the no-fhs variant
 home.packages = [
   antigravity-nix.packages.${system}.google-antigravity-no-fhs
-  antigravity-nix.packages.${system}.google-antigravity-ide-no-fhs
 ];
 ```
 
@@ -180,15 +165,59 @@ Or via override:
 google-antigravity.override { useFHS = false; }
 ```
 
-### Chrome Profile Isolation
+### Browser Customization & Alternative Browsers
 
-By default, Antigravity GUI apps use your system Chrome profile (`~/.config/google-chrome`), giving access to your installed extensions. To run with an isolated Chrome profile instead (e.g., when testing untrusted apps):
+Antigravity GUI applications use a Chromium-based browser for features like `/browser` automation. By default, `google-chrome` is used on `x86_64-linux` and `chromium` on `aarch64-linux`.
+
+You can customize the browser package and profile directory using `.override`:
 
 ```nix
-google-antigravity.override { useSystemChromeProfile = false; }
+# Example 1: Use open-source Chromium
+google-antigravity.override {
+  browserPkg = pkgs.chromium;
+}
+
+# Example 2: Use Brave Browser
+google-antigravity.override {
+  browserPkg = pkgs.brave;
+}
+
+# Example 3: Use a browser or profile location without a known default
+google-antigravity.override {
+  browserPkg = pkgs.microsoft-edge;
+  browserProfileDir = "$HOME/.config/microsoft-edge";
+}
 ```
 
-This omits the `--user-data-dir` and `--profile-directory` flags, letting Chrome manage its own profile independently. Works with both FHS and non-FHS variants.
+`browserProfileDir` defaults to the standard profile directory for `google-chrome`, `chromium`, `ungoogled-chromium`, `brave` and `vivaldi`. Any other `browserPkg` requires an explicit `browserProfileDir`, so a browser is never pointed at another browser's profile by accident.
+
+How the browser is resolved and connected:
+- At runtime the wrapper prefers the system-installed browser (`/run/current-system/sw/bin/<name>`, where `<name>` is the main program of `browserPkg`), so the version matches the one that maintains your profile. It falls back to `browserPkg` when none is installed.
+- When the profile directory is not Google Chrome's, a `DevToolsActivePort` symlink is created in `~/.config/google-chrome` at launch so Antigravity can attach to the browser. An existing real file there is left untouched.
+- An internal compatibility wrapper (`chrome-wrapper`) ensures commands and automation libraries looking for either `google-chrome-stable` or `google-chrome` on `PATH` invoke your configured browser wrapper.
+
+### Browser Profile Isolation
+
+By default, Antigravity GUI apps use your user browser profile (e.g. `~/.config/google-chrome` or your configured `browserProfileDir`), giving access to your installed extensions. To run with an isolated browser profile instead (e.g., when testing untrusted apps):
+
+```nix
+google-antigravity.override { useUserProfile = false; }
+```
+
+This omits the `--user-data-dir` and `--profile-directory` flags, letting the browser manage its own profile independently, and skips the `DevToolsActivePort` symlink. Works with both FHS and non-FHS variants.
+
+### CLI Terminal Sandbox
+
+`agy` runs the agent's shell commands in a terminal sandbox, which `auto` mode turns on. On Linux the sandbox holds your project folders, the standard system directories and the paths allowed by `read_file(...)` and `write_file(...)` permission rules. On a Nix system `/nix/store` is none of these, so the sandbox cannot start and every sandboxed command fails with `connecting to sandbox server: ... connection reset by peer` (`sbox: exec /proc/self/exe: no such file or directory` in `~/.gemini/antigravity-cli/cli.log`).
+
+On Linux, `bin/agy` is therefore a launcher. Before it starts the CLI it adds read-only rules for these paths, when they exist, to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`:
+
+- `/nix/store`, `/nix/var/nix/profiles` and `/run/current-system`
+- `~/.nix-profile` and `$XDG_STATE_HOME/nix/profiles` (`~/.local/state/nix/profiles` by default)
+
+It prints a line on stderr when it changes the file and keeps every other setting and rule. It leaves the file alone when the file is not valid JSON, is read-only or is a link into the Nix store (a `settings.json` managed by Home Manager): it then prints a warning that lists the missing rules, for you to add there, and starts the CLI anyway. Writes and network access stay restricted in the sandbox.
+
+A `--settings` argument that carries its own `permissions.allow` replaces the saved list for that session, these rules included: add them to it. To run the CLI without the launcher, use the binary at `google-antigravity-cli.unwrapped`.
 
 ## Usage
 
@@ -198,8 +227,7 @@ antigravity-ide              # launch Antigravity IDE
 agy                          # use the Antigravity CLI
 ```
 
-`antigravity-ide` is the IDE's own VS Code-style command-line script, so the
-usual extension commands work without opening a window:
+`antigravity-ide` is the IDE's own VS Code-style command-line script, so the usual extension commands work without opening a window:
 
 ```bash
 antigravity-ide --install-extension publisher.name   # from Open VSX
@@ -210,11 +238,11 @@ antigravity-ide --list-extensions --show-versions
 ## Version Pinning
 
 ```nix
-# Follow latest (recommended)
+# Follow this fork
 inputs.antigravity-nix.url = "github:UnbreakableMJ/antigravity-nix";
 
 # Pin to a specific release
-inputs.antigravity-nix.url = "github:UnbreakableMJ/antigravity-nix/v2.0.3-6242596486512640";
+inputs.antigravity-nix.url = "github:UnbreakableMJ/antigravity-nix/v2.6.0-5526304964083712";
 ```
 
 Update to the latest version:
@@ -232,7 +260,7 @@ All releases: https://github.com/UnbreakableMJ/antigravity-nix/releases
 The Antigravity IDE currently has a known bug across all Linux distributions (not just NixOS) where it may freeze the system upon closing. As a workaround, you can force-kill the process immediately *after* closing the window to prevent the freeze (do not run this before closing, or your work may not be saved):
 
 ```bash
-kill -9 $(pgrep -f antigravity-ide)
+pkill -9 -f antigravity-ide
 ```
 
 ### `fetchurl` fails or hash mismatches
@@ -252,21 +280,21 @@ This bypasses `fetchurl` while keeping the rest of the packaging (FHS wrapping, 
 
 ### Antigravity SDK
 
-`google-antigravity-sdk` packages the `google-antigravity` PyPI library (`pip install google-antigravity`) — a Python SDK for building custom agents on Antigravity and Gemini, imported as `google.antigravity`. Unlike the other three components, it is sourced directly from PyPI rather than Google's Cloud Run auto-updater endpoints, since that's the only place it's published. It's supported on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` — there is currently no `x86_64-darwin` (Intel Mac) wheel published upstream, so that platform is unsupported until Google ships one.
+`google-antigravity-sdk` packages the `google-antigravity` PyPI library, a Python SDK for building custom agents on Antigravity and Gemini. Import it as `google.antigravity`. It needs a newer nixpkgs than the one this flake locks (`protobuf` 7.35 and `uvicorn` 0.46), so build it with a current `nixos-unstable`. It is a Python package, so add it to a Python environment. With the [overlay](#overlay), it uses the same Python as your nixpkgs:
+
+```nix
+pkgs.python3.withPackages (_: [ pkgs.google-antigravity-sdk ])
+```
 
 ## Requirements
 
 - Nix with flakes enabled
-- `allowUnfree = true` (Antigravity is proprietary software)
+- `allowUnfree = true` (Antigravity is proprietary software, and default `browserPkg` is `google-chrome` on `x86_64-linux`)
 - On `aarch64-linux`, Chromium is used automatically since Google Chrome is unavailable
 
-## Contributors
+### macOS (experimental)
 
-| Contributor | Role |
-|---|---|
-| [jacopone](https://github.com/jacopone) | Original author |
-| [UnbreakableMJ](https://github.com/UnbreakableMJ) | Maintainer |
-| [Claude](https://claude.ai) (Anthropic) | AI contributor — code review, packaging improvements, documentation |
+The darwin packages (`x86_64-darwin`, `aarch64-darwin`) evaluate and fetch the official macOS builds, but are **untested** — this fork builds and tests `x86_64-linux` only. The CLI (`agy`, a plain binary) is the most likely to work; the GUI apps copy the `.app` into `$out/Applications` without code-signing or quarantine handling and may not launch cleanly. Reports and fixes from macOS users are welcome.
 
 ## Contributing
 
@@ -274,6 +302,14 @@ This bypasses `fetchurl` while keeping the rest of the packaging (FHS wrapping, 
 2. Create a feature branch
 3. Test with `nix build` and `nix flake check`
 4. Submit a pull request
+
+## Contributors
+
+| Contributor | Role |
+|---|---|
+| [jacopone](https://github.com/jacopone) and the [upstream contributors](https://github.com/jacopone/antigravity-nix/graphs/contributors) | Original project |
+| [UnbreakableMJ](https://github.com/UnbreakableMJ) | Maintainer of this fork |
+| [Claude](https://claude.ai) (Anthropic) | AI contributor: code review, packaging improvements, documentation |
 
 ## License
 

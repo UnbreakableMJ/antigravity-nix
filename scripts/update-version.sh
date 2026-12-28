@@ -15,35 +15,11 @@ if [[ ! -f "$OUTPUT_JSON" ]]; then
     echo "{}" > "$OUTPUT_JSON"
 fi
 
-# The Desktop app's version comes from the DOWNLOAD PAGE, not from its
-# auto-updater endpoint.
-#
-# That endpoint is not merely occasionally stale — it has been serving a build
-# from 2026-05-19 while the page linked 2.3.1 (2026-07-16) and then 2.8.1
-# (2026-08-13). Trusting it once already downgraded this pin by two releases,
-# and the is_downgrade guard is what caught it. Consulting the page removes the
-# need for the guard to catch it at all: the page links the artifacts users
-# actually get, in the same antigravity-hub bucket this file pins.
-#
-# Note the execution id is NOT a recency signal and must not be used as one:
-# the stale 2.0.0 carries 6324554176528384 while the newer 2.3.1 carries
-# 5358163105546240. Compare semver, or compare nothing.
-DOWNLOAD_PAGE="https://antigravity.google/download"
-
-fetch_app_version_from_page() {
-    # --compressed because the page is served brotli/gzip; without it the body
-    # is binary and every grep silently finds nothing.
-    curl -sL --compressed --max-time 30 "$DOWNLOAD_PAGE" \
-        | grep -oE 'antigravity-hub/[0-9]+\.[0-9]+\.[0-9]+-[0-9]+/' \
-        | head -1 \
-        | sed 's|antigravity-hub/||; s|/$||'
-}
-
 log_info "Fetching IDE/App latest versions..."
-APP_VER=$(fetch_app_version_from_page)
+APP_VER=$(curl -sL "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/releases" | jq -r '.[0] | .version + "-" + .execution_id')
 IDE_VER=$(curl -sL "https://antigravity-ide-auto-updater-974169037036.us-central1.run.app/releases" | jq -r '.[0] | .version + "-" + .execution_id')
 
-if [[ -z "$APP_VER" ]]; then log_error "Failed to read the App version from $DOWNLOAD_PAGE"; exit 1; fi
+if [[ -z "$APP_VER" || "$APP_VER" == "null-null" ]]; then log_error "Failed to fetch App version"; exit 1; fi
 if [[ -z "$IDE_VER" || "$IDE_VER" == "null-null" ]]; then log_error "Failed to fetch IDE version"; exit 1; fi
 
 get_hash() {
@@ -106,7 +82,7 @@ process_app() {
     local version="$2"
     local base_url="$3"
     local is_ide="$4"
-
+    
     # Check existing version
     local current_url=$(jq -r ".\"$name\".\"x86_64-linux\".url" "$OUTPUT_JSON" 2>/dev/null || echo "null")
     if [[ "$current_url" != "null" ]]; then
@@ -120,9 +96,9 @@ process_app() {
             return 0
         fi
     fi
-
+    
     log_info "Updating $name to $version..."
-
+    
     # Define standard platforms mapping
     local platforms=(
         "x86_64-linux:linux-x64:Antigravity${is_ide:+%20IDE}.tar.gz"
@@ -130,14 +106,14 @@ process_app() {
         "x86_64-darwin:darwin-x64:Antigravity${is_ide:+%20IDE}.dmg"
         "aarch64-darwin:darwin-arm:Antigravity${is_ide:+%20IDE}.dmg"
     )
-
+    
     local jq_payload="{}"
-
+    
     for plat in "${platforms[@]}"; do
         IFS=':' read -r nix_os api_os filename <<< "$plat"
         log_info "Fetching hash for $name on $nix_os..."
         local url="${base_url}/${version}/${api_os}/${filename}"
-
+        
         # Always provide a safe name to avoid illegal characters (like %20) in the Nix store path
         local current_name_arg=""
         if [[ "$is_ide" == "true" ]]; then
@@ -150,16 +126,16 @@ process_app() {
 
         local hash=$(get_hash "$url" "$current_name_arg")
         local sri_hash=$(to_sri "$hash")
-
+        
         if [[ -z "$sri_hash" ]]; then
             log_error "Failed to get hash for $url"
             exit 1
         fi
-
+        
         jq_payload=$(echo "$jq_payload" | jq --arg plat "$nix_os" --arg url "$url" --arg hash "$sri_hash" \
             '.[$plat] = {url: $url, hash: $hash}')
     done
-
+    
     local tmp_json=$(mktemp)
     jq --arg name "$name" --argjson payload "$jq_payload" '.[$name] = $payload' "$OUTPUT_JSON" > "$tmp_json"
     mv "$tmp_json" "$OUTPUT_JSON"
@@ -201,9 +177,8 @@ else
     log_info "Updating Antigravity SDK to $SDK_LATEST_VER..."
 
     # Map PyPI wheel platform tags to Nix systems. win_amd64/win_arm64 have no
-    # matching Nix system (expected, not an error). There is currently no
-    # x86_64-darwin (Intel Mac) wheel published at all, so that platform stays
-    # absent from versions.json and pkgs/sdk.nix throws a clear error for it.
+    # matching Nix system (expected, not an error). A platform with no wheel
+    # stays absent from versions.json and pkgs/sdk.nix throws a clear error for it.
     sdk_payload="{}"
     sdk_matched=0
 
@@ -282,16 +257,16 @@ for plat in "${CLI_PLATFORMS[@]}"; do
     log_info "Fetching CLI manifest for $nix_os..."
     manifest_url="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${api_os}.json"
     manifest_json=$(curl -sL "$manifest_url" || echo "")
-
+    
     if [[ -z "$manifest_json" ]]; then
         log_error "Failed to fetch manifest: $manifest_url"
         exit 1
     fi
-
+    
     url=$(echo "$manifest_json" | jq -r '.url')
     hash=$(echo "$manifest_json" | jq -r '.sha512')
     sri_hash="sha512-$hash"
-
+    
     cli_payload=$(echo "$cli_payload" | jq --arg plat "$nix_os" --arg url "$url" --arg hash "$sri_hash" \
         '.[$plat] = {url: $url, hash: $hash}')
 done

@@ -8,6 +8,7 @@
   copyDesktopItems,
   makeWrapper,
   writeShellScript,
+  runCommand,
   asar,
   bash,
   alsa-lib,
@@ -26,6 +27,8 @@
   libgbm,
   libglvnd,
   libnotify,
+  libpulseaudio,
+  pipewire,
   libsecret,
   libuuid,
   libxkbcommon,
@@ -49,12 +52,40 @@
   libxshmfence,
   libxkbfile,
   zlib,
-  undmg,
+  _7zz,
+  darwin,
+  callPackage,
+  # Backend the no-FHS IDE spawns in place of the agy binary it would download
+  google-antigravity-cli ? callPackage ./cli.nix { },
   appType,
   useFHS ? true,
-  useSystemChromeProfile ? true,
+  useUserProfile ? (
+    if useSystemChromeProfile != null then
+      lib.warn "google-antigravity: useSystemChromeProfile is deprecated; use useUserProfile instead." useSystemChromeProfile
+    else
+      true
+  ),
+  useSystemChromeProfile ? null,
   google-chrome ? null,
-  extraBwrapArgs ? [],
+  browserPkg ? (
+    if stdenv.hostPlatform.isAarch64 && stdenv.hostPlatform.isLinux then chromium else google-chrome
+  ),
+  # Pointing a browser at another browser's profile can corrupt it, so only
+  # default the directory for browsers whose location is known.
+  browserProfileDir ? (
+    {
+      google-chrome = "$HOME/.config/google-chrome";
+      chromium = "$HOME/.config/chromium";
+      ungoogled-chromium = "$HOME/.config/chromium";
+      brave = "$HOME/.config/BraveSoftware/Brave-Browser";
+      vivaldi = "$HOME/.config/vivaldi";
+    }
+    .${lib.getName browserPkg} or (throw ''
+      google-antigravity: no default profile directory known for ${lib.getName browserPkg}.
+      Set browserProfileDir, or useUserProfile = false to not use a profile.
+    '')
+  ),
+  extraBwrapArgs ? [ ],
   srcOverride ? null,
 }:
 let
@@ -65,62 +96,37 @@ let
   system = stdenv.hostPlatform.system;
 
   platformInfo =
-    versions.${appType}.${system} or (throw "Unsupported system for ${appType}: ${system}");
+    versions.${appType}.${system} or (throw "Unsupported system for Antigravity ${appType}: ${system}");
 
   finalUrl = platformInfo.url;
   finalHash = platformInfo.hash;
 
   version =
     let
-      match = builtins.match ".*\/([0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+)\/.*" finalUrl;
+      match = builtins.match ".*/([0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+)/.*" finalUrl;
     in
     if match != null then builtins.elemAt match 0 else "unknown";
 
   pname = if isIde then "google-antigravity-ide" else "google-antigravity2";
   desktopName = if isIde then "Google Antigravity IDE" else "Google Antigravity";
-  # The Desktop tarball names its Electron binary antigravity-app (seen in
-  # 2.43.0; it was plain antigravity in 2.28.1).
-  binaryRelPath = if isIde then "antigravity-ide" else "antigravity-app";
-  # The IDE ships VS Code's CLI script, which runs cli.js under
-  # ELECTRON_RUN_AS_NODE: it handles --install-extension, --list-extensions,
-  # --version and the like, and launches the GUI for everything else.
-  # Exec'ing the Electron binary directly turns every CLI call into a GUI
-  # launch. Antigravity 2.0 is not a VS Code fork and ships no such script.
-  entryRelPath = if isIde then "bin/antigravity-ide" else binaryRelPath;
+  # For the IDE, launch through the bundled CLI launcher (bin/antigravity-ide)
+  # rather than the top-level Electron binary. The launcher runs the app via
+  # resources/app/out/cli.js, which hands the arguments to a running or newly
+  # spawned detached window and returns, so `antigravity-ide <FOLDER>` gives the
+  # shell back instead of blocking it (v1 behaviour; see issue #55). The base app
+  # tarball ships no bin/ launcher and no cli.js, so it keeps exec'ing its binary.
+  binaryRelPath = if isIde then "bin/antigravity-ide" else "antigravity-app";
   desktopIcon = if isIde then "antigravity-ide" else "antigravity";
+  # Must match the WM_CLASS of the running window, or the desktop does not link
+  # the window to its launcher (checked with xprop on 2.43.1 and 2.10.0).
   startupWMClass = if isIde then "Antigravity IDE" else "antigravity-app";
-  metaDescription =
-    if isIde then
-      "Google Antigravity IDE - the VS Code-based IDE fork, distributed via edgedl.me.gvt1.com"
-    else
-      "Google Antigravity 2.0 - standalone Desktop app for agent orchestration (no IDE required), distributed via the antigravity-hub bucket";
 
-  isAarch64 = system == "aarch64-linux";
-
-  browserPkg =
-    if isAarch64
-    then chromium
-    else if google-chrome != null
-    then google-chrome
-    else
-      throw ''
-        google-chrome is required on ${stdenv.hostPlatform.system} builds.
-        Make sure you have allowUnfree = true or pass a google-chrome package.
-      '';
-
-  browserCommand =
-    if isAarch64
-    then "chromium"
-    else "google-chrome-stable";
-
-  browserProfileDir =
-    if isAarch64
-    then "$HOME/.config/chromium"
-    else "$HOME/.config/google-chrome";
+  browserExe = lib.getExe browserPkg;
+  browserCommand = baseNameOf browserExe;
 
   finalSrc =
-    if srcOverride != null
-    then srcOverride
+    if srcOverride != null then
+      srcOverride
     else
       fetchurl {
         url = finalUrl;
@@ -128,23 +134,45 @@ let
       };
 
   # Create a browser wrapper
-  # When useSystemChromeProfile is true (default), forces use of the user's
-  # existing Chrome profile so extensions are available to Antigravity.
-  # When false, omits profile flags so Chrome runs with its own default
-  # behavior, isolating Antigravity from the user's main profile.
-  chrome-wrapper = writeShellScript "${browserCommand}-with-profile" ''
+  browserScript = writeShellScript "google-chrome-stable" ''
     set -euo pipefail
 
-    system_browser="/run/current-system/sw/bin/${browserCommand}"
-    browser_cmd="$system_browser"
+    # Prefer the system-installed browser: it is the version that last wrote
+    # the user's profile, and this flake's nixpkgs pin can lag well behind it.
+    browser_cmd="/run/current-system/sw/bin/${browserCommand}"
 
-    if [ ! -x "$system_browser" ]; then
-      browser_cmd=${browserPkg}/bin/${browserCommand}
+    if [ ! -x "$browser_cmd" ]; then
+      browser_cmd="${browserExe}"
     fi
 
     exec "$browser_cmd" \
-      ${lib.optionalString useSystemChromeProfile ''--user-data-dir="${browserProfileDir}" --profile-directory=Default''} \
+      ${lib.optionalString useUserProfile ''--user-data-dir="${browserProfileDir}" --profile-directory=Default''} \
       "$@"
+  '';
+
+  # Antigravity attaches to a running browser through the DevToolsActivePort
+  # file in Google Chrome's config directory. When the configured profile
+  # lives elsewhere, link its port file there. Run from the app launchers so
+  # the link exists before the app looks for it. A real port file left there
+  # by Google Chrome is never replaced.
+  linkDevToolsPort = lib.optionalString useUserProfile ''
+    chrome_dir="''${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome"
+    if [ "${browserProfileDir}" != "$chrome_dir" ]; then
+      port_link="$chrome_dir/DevToolsActivePort"
+      if [ -L "$port_link" ] || [ ! -e "$port_link" ]; then
+        mkdir -p "$chrome_dir"
+        ln -sfn "${browserProfileDir}/DevToolsActivePort" "$port_link"
+      else
+        echo "antigravity: $port_link is owned by another browser, not linking it to ${browserProfileDir}" >&2
+      fi
+    fi
+  '';
+
+  # Package containing google-chrome-stable wrapper and google-chrome symlink
+  chrome-wrapper = runCommand "antigravity-browser-wrapper" { } ''
+    mkdir -p $out/bin
+    ln -s ${browserScript} $out/bin/google-chrome-stable
+    ln -s ${browserScript} $out/bin/google-chrome
   '';
 
   # Libraries loaded via dlopen() at runtime
@@ -154,6 +182,7 @@ let
     systemdLibs
     libnotify
     libsecret
+    libpulseaudio
   ];
 
   # Libraries linked normally (resolved by autoPatchelf via rpath)
@@ -201,7 +230,10 @@ let
     comment = "Next-generation agentic IDE";
     exec = "${desktopIcon} %U";
     icon = desktopIcon;
-    categories = ["Development" "IDE"];
+    categories = [
+      "Development"
+      "IDE"
+    ];
     startupNotify = true;
     inherit startupWMClass;
     mimeTypes = [
@@ -210,11 +242,11 @@ let
   };
 
   meta = with lib; {
-    description = metaDescription;
+    description = desktopName;
     homepage = "https://antigravity.google";
     license = licenses.unfree;
     platforms = platforms.linux ++ platforms.darwin;
-    maintainers = [];
+    maintainers = [ ];
     mainProgram = desktopIcon;
   };
 
@@ -230,17 +262,7 @@ let
     dontPatchELF = true;
     dontStrip = true;
 
-    nativeBuildInputs = [asar];
-
-    unpackPhase = ''
-      tar -xzf $src
-      for d in *; do
-        if [ -d "$d" ]; then
-          cd "$d"
-          break
-        fi
-      done
-    '';
+    nativeBuildInputs = [ asar ];
 
     postPatch = ''
       packed="resources/app/node_modules.asar"
@@ -263,6 +285,16 @@ let
       fi
     '';
 
+    unpackPhase = ''
+      tar -xzf $src
+      for d in *; do
+        if [ -d "$d" ]; then
+          cd "$d"
+          break
+        fi
+      done
+    '';
+
     installPhase = ''
       runHook preInstall
 
@@ -271,8 +303,8 @@ let
 
       # The wrapper execs this path by name, so a rename upstream would
       # otherwise build cleanly and fail only at launch.
-      if [ ! -x "$out/lib/${pname}/${entryRelPath}" ]; then
-        echo "launcher ${entryRelPath} is missing from the upstream tarball" >&2
+      if [ ! -x "$out/lib/${pname}/${binaryRelPath}" ]; then
+        echo "launcher ${binaryRelPath} is missing from the upstream tarball" >&2
         exit 1
       fi
 
@@ -294,27 +326,38 @@ let
   # FHS environment for running Antigravity
   fhs = buildFHSEnv {
     name = "${pname}-fhs";
-    targetPkgs = pkgs:
+    targetPkgs =
+      pkgs:
       runtimeLibs
       ++ [
         pkgs.udev
         pkgs.libudev0-shim
-      ]
-      ++ lib.optional (browserPkg != null) browserPkg;
+        browserPkg
+        # google-chrome ships the same bin names; the wrapper must win
+        (lib.hiPrio chrome-wrapper)
+      ];
 
     extraBwrapArgs = [
       "--bind-try /etc/nixos/ /etc/nixos/"
       "--ro-bind-try /etc/xdg/ /etc/xdg/"
       "--ro-bind-try /etc/nixpkgs/ /etc/nixpkgs/"
-    ] ++ extraBwrapArgs;
+    ]
+    ++ extraBwrapArgs;
 
     runScript = writeShellScript "${pname}-wrapper" ''
       # Set Chrome paths to use our wrapper that forces user profile
       # This ensures extensions installed in user's Chrome profile are available
-      export CHROME_BIN=${chrome-wrapper}
-      export CHROME_PATH=${chrome-wrapper}
+      export CHROME_BIN=${chrome-wrapper}/bin/google-chrome-stable
+      export CHROME_PATH=${chrome-wrapper}/bin/google-chrome-stable
 
-      exec ${antigravity-unwrapped}/lib/${pname}/${entryRelPath} ${lib.optionalString isIde "--user-data-dir=$HOME/.antigravity-ide"} "$@"
+      # Fallback for ALSA plugin discovery. On NixOS with
+      # services.pipewire.alsa.enable, /etc/alsa/conf.d already points
+      # alsa-lib at the plugin by absolute path and this is unused; it only
+      # matters where that config is absent. Never overrides an existing value.
+      export ALSA_PLUGIN_DIR="''${ALSA_PLUGIN_DIR:-${pipewire}/lib/alsa-lib}"
+
+      ${linkDevToolsPort}
+      exec ${antigravity-unwrapped}/lib/${pname}/${binaryRelPath} ${lib.optionalString isIde "--user-data-dir=$HOME/.antigravity-ide"} "$@"
     '';
 
     inherit meta;
@@ -331,7 +374,7 @@ let
       asar
     ];
 
-    desktopItems = [desktopItem];
+    desktopItems = [ desktopItem ];
 
     installPhase = ''
       runHook preInstall
@@ -355,7 +398,7 @@ let
     '';
   };
 
-  # ── Non-FHS variant ────────────────────────────────────────
+  # ── Non-FHS variant (Linux) ────────────────────────────────
   # Uses autoPatchelfHook instead of buildFHSEnv.
   # This avoids the bubblewrap sandbox that sets the kernel
   # "no new privileges" flag, which prevents sudo from working
@@ -387,16 +430,6 @@ let
     dontBuild = true;
     dontConfigure = true;
 
-    unpackPhase = ''
-      tar -xzf $src
-      for d in *; do
-        if [ -d "$d" ]; then
-          cd "$d"
-          break
-        fi
-      done
-    '';
-
     postPatch = ''
       packed="resources/app/node_modules.asar"
       unpacked="resources/app/node_modules"
@@ -416,9 +449,47 @@ let
             --replace-fail "/bin/bash" "${bash}/bin/bash"
         fi
       fi
+    ''
+    # The IDE's agy extension downloads a generic Linux agy into ~/.gemini/bin
+    # and spawns it as its backend. Outside the FHS environment that binary has
+    # no ELF interpreter (unless nix-ld is enabled), so the spawn fails with
+    # ENOENT (issue #145). Make the extension use the Nix-built CLI instead. The
+    # anchors are class members, whose names survive minification. The
+    # extension gets the binary itself where the package has one apart from
+    # bin/agy (passthru.unwrapped): on Linux bin/agy is a launcher script
+    # that edits the CLI's saved settings (issue #167).
+    + lib.optionalString isIde ''
+      ext=resources/app/extensions/agy/vscode/extension.js
+      agy=${google-antigravity-cli.unwrapped or (lib.getExe google-antigravity-cli)}
+      for anchor in 'this\.binaryAcquirer=[A-Za-z0-9_$]+;' 'getInstalledTargetPath\(\)\{return [A-Za-z0-9_$]+\(\)\}'; do
+        n=$(grep -oE "$anchor" "$ext" | wc -l)
+        if [ "$n" -ne 1 ]; then
+          echo "error: expected one match of '$anchor' in $ext, found $n" >&2
+          exit 1
+        fi
+      done
+      sed -E -i \
+        -e "s|this\.binaryAcquirer=[A-Za-z0-9_\$]+;|this.binaryAcquirer=async()=>\"$agy\";|" \
+        -e "s|getInstalledTargetPath\(\)\{return [A-Za-z0-9_\$]+\(\)\}|getInstalledTargetPath(){return \"$agy\"}|" \
+        "$ext"
+      n=$(grep -oF "\"$agy\"" "$ext" | wc -l)
+      if [ "$n" -ne 2 ]; then
+        echo "error: expected 2 references to $agy in $ext after patching, found $n" >&2
+        exit 1
+      fi
     '';
 
-    desktopItems = [desktopItem];
+    unpackPhase = ''
+      tar -xzf $src
+      for d in *; do
+        if [ -d "$d" ]; then
+          cd "$d"
+          break
+        fi
+      done
+    '';
+
+    desktopItems = [ desktopItem ];
 
     installPhase = ''
       runHook preInstall
@@ -428,8 +499,8 @@ let
 
       # The wrapper execs this path by name, so a rename upstream would
       # otherwise build cleanly and fail only at launch.
-      if [ ! -x "$out/lib/${pname}/${entryRelPath}" ]; then
-        echo "launcher ${entryRelPath} is missing from the upstream tarball" >&2
+      if [ ! -x "$out/lib/${pname}/${binaryRelPath}" ]; then
+        echo "launcher ${binaryRelPath} is missing from the upstream tarball" >&2
         exit 1
       fi
 
@@ -447,16 +518,24 @@ let
       #!/bin/sh
       bin="$1"
       shift
+      ${linkDevToolsPort}
       exec "$bin" ${lib.optionalString isIde ''--user-data-dir="$HOME/.antigravity-ide"''} "$@"
       EOF
       chmod +x $out/lib/${pname}/launcher.sh
 
       mkdir -p $out/bin
       makeWrapper $out/lib/${pname}/launcher.sh $out/bin/${desktopIcon} \
-        --add-flags $out/lib/${pname}/${entryRelPath} \
-        --set CHROME_BIN ${chrome-wrapper} \
-        --set CHROME_PATH ${chrome-wrapper} \
+        --add-flags $out/lib/${pname}/${binaryRelPath} \
+        --set CHROME_BIN ${chrome-wrapper}/bin/google-chrome-stable \
+        --set CHROME_PATH ${chrome-wrapper}/bin/google-chrome-stable \
+        --prefix PATH : "${
+          lib.makeBinPath [
+            chrome-wrapper
+            browserPkg
+          ]
+        }" \
         --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath dlopenLibs}" \
+        --set-default ALSA_PLUGIN_DIR "${pipewire}/lib/alsa-lib" \
         --prefix XDG_DATA_DIRS : "${gsettings-desktop-schemas}/share/gsettings-schemas/${gsettings-desktop-schemas.name}:${gtk3}/share/gsettings-schemas/${gtk3.name}"
 
       # Install icon from the app resources
@@ -481,20 +560,45 @@ let
     inherit pname version meta;
     src = finalSrc;
 
-    nativeBuildInputs = [undmg];
+    nativeBuildInputs = [
+      _7zz
+      darwin.sigtool
+    ];
 
     sourceRoot = ".";
+
+    dontFixup = true;
 
     installPhase = ''
       runHook preInstall
 
       mkdir -p $out/Applications
-      cp -r *.app $out/Applications/
+
+      shopt -s nullglob
+      apps=( ./*.app ./*/*.app )
+      if [ ''${#apps[@]} -ne 1 ]; then
+        echo "error: expected exactly one .app bundle in DMG, found ''${#apps[@]}: ''${apps[*]}" >&2
+        exit 1
+      fi
+      appDir="''${apps[0]}"
+      cp -r "$appDir" $out/Applications/
+
+      destApp="$out/Applications/$(basename "$appDir")"
+      for exe in "$destApp"/Contents/MacOS/*; do
+        if [ -f "$exe" ] && [ -x "$exe" ]; then
+          codesign --force --sign - "$exe"
+        fi
+      done
 
       runHook postInstall
     '';
   };
 in
+assert lib.assertMsg (stdenv.hostPlatform.isDarwin || browserPkg != null) ''
+  No browser package available for Antigravity on ${stdenv.hostPlatform.system}.
+  Make sure you have allowUnfree = true to use google-chrome, or override
+  browserPkg with pkgs.chromium / pkgs.brave.
+'';
 if stdenv.hostPlatform.isDarwin then
   darwin-package
 else if useFHS then
